@@ -40,6 +40,7 @@ import com.health.openscale.core.bluetooth.scales.HoffenBbs8107Handler
 import com.health.openscale.core.bluetooth.scales.HuaweiAhCh100Handler
 import com.health.openscale.core.bluetooth.scales.HuaweiCH100SHandler
 import com.health.openscale.core.bluetooth.scales.IHealthHS3Handler
+import com.health.openscale.core.bluetooth.scales.IcomonVariantHandler
 import com.health.openscale.core.bluetooth.scales.InlifeHandler
 import com.health.openscale.core.bluetooth.scales.LinkMode
 import com.health.openscale.core.bluetooth.scales.MGBHandler
@@ -99,8 +100,11 @@ class ScaleFactory @Inject constructor(
     // Order matters: createCommunicator() returns the FIRST handler whose supportFor() is non-null.
     // TaylorBIAHandler must stay ahead of MGBHandler — both live on service 0xFFB0, and MGBHandler
     // also matches that service, so a later position would let MGB wrongly claim the Taylor scale.
+    // IcomonVariantHandler doit aussi passer AVANT MGBHandler (même service 0xFFB0, supportFor plus
+    // restrictif sur le nom) pour capter la balance dont le format de trame diffère du MGB standard.
     private val modernKotlinHandlers: List<ScaleDeviceHandler> = listOf(
         TaylorBIAHandler(),
+        IcomonVariantHandler(),
         RyFitHandler(),
         CultSmartScaleProHandler(),
         RealmeSmartScaleHandler(),
