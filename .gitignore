@@ -63,4 +63,5 @@ fastlane/readme.md
 fastlane/README.md
 
 #kotin
-.kotlin
+.kotlin.ble-venv/
+.ble-venv/

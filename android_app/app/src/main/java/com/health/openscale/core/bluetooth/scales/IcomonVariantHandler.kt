@@ -27,79 +27,66 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Variante "Icomon / SWAN (MGB)" — balance Bluetooth annonçant le service 0xFFB0
- * mais utilisant un FORMAT DE TRAME DE DONNÉES DIFFÉRENT du MGBHandler standard.
+ * Variante "Icomon / SWAN (MGB)" — balance Bluetooth (annoncée "Balance") sur le
+ * service 0xFFB0, proche du DrTrust SSW532 / ICOMON, mais avec un FORMAT DE TRAME
+ * DIFFÉRENT → ni MGBHandler ni DrTrustSSW532Handler ne la décodent.
  *
- * Contexte (reverse-engineering, juin 2026) :
- * Cette balance se connecte exactement comme une MGB (mêmes UUIDs FFB0/FFB1/FFB2,
- * même séquence d'init AC 02 ...), mais le MGBHandler standard n'enregistre AUCUNE
- * mesure car ses trames de données ont une autre structure :
- *   - MGB standard : trames commençant par "AC 02|03 FF ..." puis "01 00 ...".
- *   - Cette variante : trames de 20 octets "<seq> 07 00 A2 <état> 00 <données> ...".
+ * Reverse-engineering (juin 2026, captures BLE directes via bleak depuis un PC).
+ * Connexion + init IDENTIQUES au MGB (UUIDs FFB0/FFB1/FFB2, séquence AC 02 …).
+ * DEUX canaux de données :
  *
- * Format observé (notify sur 0xFFB2, 20 octets) :
- *   index:  0    1  2  3   4     5   6  7  8   9 ...
- *   octet: [seq][07][00][A2][état][00][P2 P1 P0][... compo ? ...][checksum]
- *   - [0] seq    : compteur de séquence qui s'incrémente (E9, EA, EB, ... F0, F1 ...).
- *   - [1..2]     : 07 00 (constant).
- *   - [3]        : A2 (constant, type de trame ?).
- *   - [4] état   : 01 = présence/tare, 02 = mesure en cours, 04 = stabilisé (hypothèse).
- *   - [5]        : 00 (constant).
- *   - [6..8]     : POIDS sur 3 octets BIG-ENDIAN, en grammes (÷1000 = kg). VÉRIFIÉ.
- *                  ex. 01 C5 52 = 0x01C552 = 116050 → 116.05 kg (poids réel confirmé).
- *   - [9..18]    : ZÉRO dans la capture disponible (compo NON mesurée — message
- *                  "pieds nus"/contact électrodes absent). >>> À DÉCODER <<< quand on
- *                  disposera d'une capture où la composition est effectivement mesurée.
- *   - [19]       : probablement un checksum (= somme des octets significatifs ? À confirmer).
+ * 1) 0xFFB2 (notify) — flux POIDS live, 20 octets :
+ *      [seq][07][00][A2][état][00][poids 3o BE]…[chk]
+ *      - état : 01 présence/tare, 02 mesure, 04 stabilisé.
+ *      - poids [6..8] uint24 BE en grammes ÷1000. Vérifié (01 C4 8A → 115.85 kg).
  *
- * ÉTAT ACTUEL : ce handler ne décode QUE LE POIDS, et de façon prudente
- * (uniquement quand la valeur est non nulle et stable). La composition corporelle
- * (graisse, muscle, eau, os) reste TODO faute de trames de référence — voir plus bas.
+ * 2) 0xFFB3 (indicate) — trame RÉSULTAT, 20 octets, "<seq> 08 00 <type> …" :
+ *      - type 0xA1 : config/statut, CONSTANTE entre pesées → ignorée.
+ *      - type 0xA3 : poids + composition partielle :
+ *          [5..7]   poids        uint24 BE ÷1000 (kg)
+ *          [8..9]   masse grasse uint16 LE ÷10   (kg)   — 0 tant que non mesurée
+ *          [10..11] protéines    uint16 LE ÷10   (%)
  *
- * POUR FINIR LE DÉCODAGE (session future) :
- *   1) Faire une pesée avec bon contact électrodes (compo affichée dans FitDays).
- *   2) Activer le log openScale (mode dev) OU capturer un btsnoop_hci.log pendant
- *      que FitDays lit la balance.
- *   3) Repérer dans les trames "07 00 A2 ..." les octets [9..18] désormais non nuls
- *      → identifier graisse %, muscle %, eau %, masse osseuse (probablement uint16,
- *        échelle ×0.1, little- ou big-endian — tester les deux contre les valeurs FitDays).
- *   4) Remplir parseBodyComposition() ci-dessous et activer DeviceCapability.BODY_COMPOSITION.
+ * La balance N'ÉMET PAS l'impédance brute ni les autres métriques (eau, os, muscle,
+ * viscéral, BMR) : elles sont calculées par l'app vendor (FitDays). On récupère donc
+ * POIDS + MASSE GRASSE, d'où l'on DÉDUIT le taux de graisse (%) et la masse maigre
+ * (poids − masse grasse). Validé contre FitDays : 34.9 kg grasse → 30.1 %, maigre 80.9 kg
+ * (FitDays : ~30.2 %, ~81.5 kg).
  *
- * NOTE : il se peut que la composition NE soit PAS calculée par la balance elle-même
- * (algorithme propriétaire côté app FitDays à partir de l'impédance brute). Dans ce cas
- * la trame ne contiendra que poids + impédance, et la compo restera hors de portée.
+ * Scripts/captures de référence : ble_scan.py, ble_capture2.py, ble_capture2_log.txt (fork).
  */
 class IcomonVariantHandler : ScaleDeviceHandler() {
 
     // -- UUIDs (identiques au MGB) --
     private val SERVICE: UUID = uuid16(0xFFB0)
-    private val CHAR_CFG: UUID = uuid16(0xFFB1)   // write
-    private val CHAR_CTRL: UUID = uuid16(0xFFB2)  // notify
+    private val CHAR_CFG: UUID = uuid16(0xFFB1)    // write
+    private val CHAR_CTRL: UUID = uuid16(0xFFB2)   // notify : flux poids live
+    private val CHAR_RESULT: UUID = uuid16(0xFFB3) // indicate : résultat (poids + compo)
 
-    // Dernier poids publié pour cette session (anti-doublons : la balance répète
-    // la même trame des dizaines de fois pendant la stabilisation).
-    private var lastPublishedWeight: Float = -1f
+    // Anti-doublons : la balance répète les trames pendant la stabilisation.
     private var published = false
 
     override fun supportFor(device: ScannedDeviceInfo): DeviceSupport? {
         // ATTENTION ordre dans ScaleFactory : ce handler ET MGBHandler vivent sur
         // le service 0xFFB0. Restreindre au maximum pour ne pas voler les vraies MGB.
-        // Ajuster le nom annoncé par ta balance ici (vu "Balance" / "Debug" dans les logs).
+        // Nom annoncé par la balance : "Balance" (confirmé par scan BLE).
         val name = device.name.lowercase(Locale.ROOT)
         val nameMatch = name == "balance" || name.startsWith("icomon")
 
         if (!nameMatch) return null
 
-        // On déclare le poids comme implémenté ; la compo est "supportée" par la balance
-        // mais pas encore décodée → on ne la met PAS dans `implemented`.
+        // Poids + composition partielle (masse grasse, masse maigre) sont décodés.
+        // La balance n'émet PAS l'impédance brute ni les autres métriques (eau, os,
+        // muscle, viscéral) → elles restent calculées côté app vendor uniquement.
         val caps = setOf(
             DeviceCapability.LIVE_WEIGHT_STREAM,
+            DeviceCapability.BODY_COMPOSITION,
             DeviceCapability.TIME_SYNC,
             DeviceCapability.USER_SYNC,
             DeviceCapability.UNIT_CONFIG,
         )
         return DeviceSupport(
-            displayName = "Icomon variant (poids only)",
+            displayName = "Icomon variant",
             capabilities = caps,
             implemented = caps,
             linkMode = LinkMode.CONNECT_GATT,
@@ -109,6 +96,7 @@ class IcomonVariantHandler : ScaleDeviceHandler() {
     // -- Session bootstrap : IDENTIQUE au MGB (même handshake observé dans les logs) --
     override fun onConnected(user: ScaleUser) {
         setNotifyOn(SERVICE, CHAR_CTRL)
+        setNotifyOn(SERVICE, CHAR_RESULT) // résultat compo (canal indicate)
 
         writeCfg(0xF7, 0, 0, 0)
         writeCfg(0xFA, 0, 0, 0)
@@ -136,58 +124,66 @@ class IcomonVariantHandler : ScaleDeviceHandler() {
 
     // -- Notifications --
     override fun onNotification(characteristic: UUID, data: ByteArray, user: ScaleUser) {
-        if (characteristic != CHAR_CTRL) return
         if (data.size != 20) return
-
-        // Format attendu : <seq> 07 00 A2 <état> 00 <poids 3o BE> ...
-        val b1 = data[1].toUByte().toInt()
-        val b2 = data[2].toUByte().toInt()
-        val b3 = data[3].toUByte().toInt()
-        if (b1 != 0x07 || b2 != 0x00 || b3 != 0xA2) return
-
-        val state = data[4].toUByte().toInt()
-
-        // Poids : 3 octets big-endian (index 6,7,8) en grammes.
-        val weightKg = readU24BE(data, 6) / 1000.0f
-        if (weightKg <= 0f) {
-            // Trame de présence/tare (poids nul) → on ré-arme pour la prochaine pesée.
-            published = false
-            return
-        }
-
-        // La balance répète la trame stabilisée en boucle. On publie une fois la
-        // valeur stable. Heuristique simple : publier quand l'état indique "stabilisé"
-        // (à confirmer : 0x04 ?) OU, à défaut, à la première valeur de poids non nulle.
-        val looksStable = state == 0x04 || state == 0x02
-        if (!published && looksStable) {
-            val m = ScaleMeasurement().apply {
-                dateTime = Date()
-                weight = weightKg
-                // TODO compo : parseBodyComposition(data, this) quand décodé.
-            }
-            publish(m)
-            lastPublishedWeight = weightKg
-            published = true
-            LogManager.d(
-                "IcomonVariant",
-                "published weight=$weightKg (state=0x%02X)".format(state),
-            )
+        when (characteristic) {
+            CHAR_CTRL -> onLiveFrame(data)
+            CHAR_RESULT -> onResultFrame(data)
         }
     }
 
     /**
-     * TODO — Décodage de la composition corporelle.
-     * Les octets [9..18] sont à 0 dans la capture disponible (compo non mesurée).
-     * Quand une capture AVEC compo sera disponible, identifier ici les champs et
-     * remplir la mesure. Pistes : graisse/muscle/eau en uint16 ×0.1 (LE ou BE).
-     *
-     * private fun parseBodyComposition(d: ByteArray, m: ScaleMeasurement) {
-     *     // m.fat    = readDeciLE(d, 9)
-     *     // m.muscle = readDeciLE(d, 11)
-     *     // m.water  = readDeciLE(d, 13)
-     *     // m.bone   = readDeciLE(d, 15)
-     * }
+     * FFB2 (notify) — flux poids live : <seq> 07 00 A2 <état> 00 <poids 3o BE> …
+     * Sert seulement à ré-armer la publication quand on quitte la balance (poids = 0).
+     * La publication finale (poids + compo) se fait sur la trame résultat FFB3.
      */
+    private fun onLiveFrame(d: ByteArray) {
+        if (d[1].toUByte().toInt() != 0x07 ||
+            d[2].toUByte().toInt() != 0x00 ||
+            d[3].toUByte().toInt() != 0xA2
+        ) return
+
+        val weightKg = readU24BE(d, 6) / 1000.0f
+        if (weightKg <= 0f) {
+            published = false // tare/présence : prêt pour la prochaine pesée
+        }
+    }
+
+    /**
+     * FFB3 (indicate) — trame résultat : <seq> 08 00 <type> …
+     *   type 0xA1 : trame de config/statut (constante) → ignorée.
+     *   type 0xA3 : poids + composition partielle :
+     *     [5..7]   poids (uint24 BE, grammes ÷1000)
+     *     [8..9]   masse grasse (uint16 LE, kg ÷10)   — 0 tant que compo non mesurée
+     *     [10..11] protéines    (uint16 LE, %  ÷10)
+     *   La balance n'émet PAS l'impédance ni les autres métriques.
+     *   On déduit : taux de graisse % = grasse/poids ; masse maigre = poids − grasse.
+     */
+    private fun onResultFrame(d: ByteArray) {
+        if (d[1].toUByte().toInt() != 0x08 || d[2].toUByte().toInt() != 0x00) return
+        if (d[3].toUByte().toInt() != 0xA3) return
+        if (published) return
+
+        val weightKg = readU24BE(d, 5) / 1000.0f
+        if (weightKg <= 0f) return
+
+        val fatMassKg = readU16LE(d, 8) / 10.0f
+        val proteinPct = readU16LE(d, 10) / 10.0f
+
+        val m = ScaleMeasurement().apply {
+            dateTime = Date()
+            weight = weightKg
+            if (fatMassKg > 0f && fatMassKg < weightKg) {
+                fat = (fatMassKg / weightKg * 100f).coerceIn(0f, 75f)
+                lbm = (weightKg - fatMassKg).coerceIn(0f, 200f)
+            }
+        }
+        publish(m)
+        published = true
+        LogManager.d(
+            "IcomonVariant",
+            "published weight=$weightKg fatKg=$fatMassKg fat%=${m.fat} lbm=${m.lbm} prot%=$proteinPct",
+        )
+    }
 
     /**
      * Écrit un paquet de config 8 octets sur 0xFFB1 (identique au MGB) :
@@ -220,11 +216,10 @@ class IcomonVariantHandler : ScaleDeviceHandler() {
         return (b0 shl 16) or (b1 shl 8) or b2
     }
 
-    /** Lit uint16 little-endian, échelle ×0.1 (utilitaire pour la compo future). */
-    @Suppress("unused")
-    private fun readDeciLE(d: ByteArray, off: Int): Float {
+    /** Lit un entier non signé 16 bits little-endian à l'offset donné. */
+    private fun readU16LE(d: ByteArray, off: Int): Int {
         val lo = d[off].toUByte().toInt()
         val hi = d[off + 1].toUByte().toInt()
-        return ((hi shl 8) or lo) / 10.0f
+        return (hi shl 8) or lo
     }
 }
