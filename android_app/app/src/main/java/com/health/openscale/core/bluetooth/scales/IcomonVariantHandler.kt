@@ -43,9 +43,9 @@ import java.util.UUID
  * 2) 0xFFB3 (indicate) — trame RÉSULTAT, 20 octets, "<seq> 08 00 <type> …" :
  *      - type 0xA1 : config/statut, CONSTANTE entre pesées → ignorée.
  *      - type 0xA3 : poids + composition partielle :
- *          [5..7]   poids        uint24 BE ÷1000 (kg)
- *          [8..9]   masse grasse uint16 LE ÷10   (kg)   — 0 tant que non mesurée
- *          [10..11] protéines    uint16 LE ÷10   (%)
+ *          [5..7]   poids          uint24 BE ÷1000 (kg)
+ *          [8..9]   masse grasse   uint16 LE ÷10   (kg)  — 0 tant que non mesurée
+ *          [10..11] masse protéique uint16 LE ÷10  (kg)  — validé vs FitDays
  *
  * La balance N'ÉMET PAS l'impédance brute ni les autres métriques (eau, os, muscle,
  * viscéral, BMR) : elles sont calculées par l'app vendor (FitDays). On récupère donc
@@ -152,11 +152,13 @@ class IcomonVariantHandler : ScaleDeviceHandler() {
      * FFB3 (indicate) — trame résultat : <seq> 08 00 <type> …
      *   type 0xA1 : trame de config/statut (constante) → ignorée.
      *   type 0xA3 : poids + composition partielle :
-     *     [5..7]   poids (uint24 BE, grammes ÷1000)
-     *     [8..9]   masse grasse (uint16 LE, kg ÷10)   — 0 tant que compo non mesurée
-     *     [10..11] protéines    (uint16 LE, %  ÷10)
-     *   La balance n'émet PAS l'impédance ni les autres métriques.
-     *   On déduit : taux de graisse % = grasse/poids ; masse maigre = poids − grasse.
+     *     [5..7]   poids          (uint24 BE, grammes ÷1000)
+     *     [8..9]   masse grasse   (uint16 LE, kg ÷10)   — 0 tant que compo non mesurée
+     *     [10..11] masse protéique (uint16 LE, kg ÷10)  — validé vs FitDays "masse protéique"
+     *   La balance n'émet PAS l'impédance ni les autres métriques (eau, os, muscle, viscéral).
+     *   Déductions : taux de graisse % = grasse/poids ; masse maigre = poids − grasse ;
+     *   protéines % (champ openScale) = masse protéique / poids (validé : 19.3/116.8 = 16.5 %
+     *   = FitDays).
      */
     private fun onResultFrame(d: ByteArray) {
         if (d[1].toUByte().toInt() != 0x08 || d[2].toUByte().toInt() != 0x00) return
@@ -167,7 +169,7 @@ class IcomonVariantHandler : ScaleDeviceHandler() {
         if (weightKg <= 0f) return
 
         val fatMassKg = readU16LE(d, 8) / 10.0f
-        val proteinPct = readU16LE(d, 10) / 10.0f
+        val proteinMassKg = readU16LE(d, 10) / 10.0f
 
         val m = ScaleMeasurement().apply {
             dateTime = Date()
@@ -176,12 +178,15 @@ class IcomonVariantHandler : ScaleDeviceHandler() {
                 fat = (fatMassKg / weightKg * 100f).coerceIn(0f, 75f)
                 lbm = (weightKg - fatMassKg).coerceIn(0f, 200f)
             }
+            if (proteinMassKg > 0f && proteinMassKg < weightKg) {
+                protein = (proteinMassKg / weightKg * 100f).coerceIn(0f, 40f)
+            }
         }
         publish(m)
         published = true
         LogManager.d(
             "IcomonVariant",
-            "published weight=$weightKg fatKg=$fatMassKg fat%=${m.fat} lbm=${m.lbm} prot%=$proteinPct",
+            "published w=$weightKg fatKg=$fatMassKg fat%=${m.fat} lbm=${m.lbm} protKg=$proteinMassKg prot%=${m.protein}",
         )
     }
 
